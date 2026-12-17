@@ -1,217 +1,203 @@
-## Djoemo library
-```
-import "github.com/adjoeio/djoemo"
-```
-is a facade library for [guregu/dynamo](https://github.com/guregu/dynamo) and uses the [repository pattern](https://deviq.com/repository-pattern) to simplify dynamodb operations (save, update , delete and retrieve) on go structs
-
-## Factories 
+# djoemo v2
 
 ```go
-// NewRepository factory method for dynamo repository
-NewRepository(dynamoClient dynamodbiface.DynamoDBAPI) RepositoryInterface
+import "github.com/adjoeio/djoemo/v2"
 ```
 
+djoemo is a repository-style wrapper around the AWS SDK v2 DynamoDB client. It covers
+key-based reads and writes, update expressions, conditional writes, queries, GSI reads,
+scans and batches with retry. Items are encoded with cached reflection, so models need
+no registration or generated code.
+
+## Install
+
+```sh
+go get github.com/adjoeio/djoemo/v2@<commit>
+```
+
+Until the first v2 tag, pin a commit. After that, `go get github.com/adjoeio/djoemo/v2`
+picks the latest release.
+
+## Example
+
 ```go
-// Key factory method to create struct implement key interface
-func Key() *key {
-    return &key{}
+package main
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/adjoeio/djoemo/v2"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+)
+
+type User struct {
+	UserUUID string
+	Email    string
 }
 
-// usage 
-key := djoemo.Key().
-    WithTableName("user").
-    WithHashKeyName("UserUUID").
-    WithHashKey("123").
-    WithRangeKeyName("CreatedAt").
-    WithRangeKey(time.Now().Day())
+func main() {
+	ctx := context.Background()
+	cfg, err := config.LoadDefaultConfig(ctx)
+	if err != nil {
+		panic(err)
+	}
+
+	repo := djoemo.NewRepository(dynamodb.NewFromConfig(cfg))
+	key := djoemo.Key().
+		WithTableName("Users").
+		WithHashKeyName("UserUUID").
+		WithHashKey("user-123")
+
+	var user User
+	found, err := repo.GetItemWithContext(ctx, key, &user)
+	if err != nil {
+		panic(err)
+	}
+	if found {
+		fmt.Println(user.Email)
+	}
+}
 ```
 
-## Interfaces
+djoemo does not create the client. Credentials, region and endpoint come from the
+AWS SDK configuration.
 
-**RepositoryInterface:**
+## Operations
+
 ```go
-// WithLog enables logging; it accepts LogInterface as logger
-WithLog(log LogInterface)
+key := djoemo.Key().WithTableName("user").WithHashKeyName("UserUUID").WithHashKey("123")
+q := djoemo.Query().WithTableName("user").WithHashKeyName("UserUUID").WithHashKey("123").
+	WithRangeKeyName("Email").WithRangeKey("user@").WithRangeOp(djoemo.BeginsWith).WithLimit(50)
 
-// WithMetrics enables metrics; it accepts MetricsInterface as metrics publisher
-WithMetrics(metricsInterface MetricsInterface)
-
-// WithPrometheusMetrics enables prometheus metrics
-WithPrometheusMetrics(registry *prometheus.Registry)
-
-// GetItemWithContext get item; it accepts a key interface that is used to get the table name, hash key and range key if it exists; the output will be given in item
-// returns true if item is found, returns false and nil if no item found, returns false and an error in case of error
-GetItemWithContext(ctx context.Context, key KeyInterface, item any) (bool, error)
-
-// SaveItemWithContext it accepts a key interface, that is used to get the table name; item is the item to be saved; context which used to enable log with context
-// returns error in case of error
-SaveItemWithContext(ctx context.Context, key KeyInterface, item any) error
-
-// UpdateWithContext updates item by key; it accepts an expression (Set, SetSet, SetIfNotExists, SetExpr); key is the key to be updated;
-// values contains the values that should be used in the update; context which used to enable log with context
-// returns error in case of error
-UpdateWithContext(ctx context.Context, expression UpdateExpression, key KeyInterface, values map[string]any) error
-
-// UpdateWithUpdateExpressions updates an item with update expressions defined at field level, enabling you to set
-// different update expressions for each field. The first key of the updateMap specifies the Update expression to use
-// for the expressions in the map
-UpdateWithUpdateExpressions(ctx context.Context, key KeyInterface, updateExpressions UpdateExpressions) error
-
-// UpdateWithUpdateExpressionsAndReturnValue updates an item with update expressions defined at field level and returns
-// the item, as it appears after the update, enabling you to set different update expressions for each field. The first
-// key of the updateMap specifies the Update expression to use for the expressions in the map
-UpdateWithUpdateExpressionsAndReturnValue(ctx context.Context, key KeyInterface, item any, updateExpressions UpdateExpressions) error
-
-// ConditionalUpdateWithUpdateExpressionsAndReturnValue updates an item with update expressions and a condition.
-// If the condition is met, the item will be updated and returned as it appears after the update.
-// The first key of the updateMap specifies the Update expression to use for the expressions in the map
-ConditionalUpdateWithUpdateExpressionsAndReturnValue(ctx context.Context, key KeyInterface, item any, updateExpressions UpdateExpressions, conditionExpression string, conditionArgs ...any) (conditionMet bool, err error)
-
-// DeleteItemWithContext item by its key; it accepts key of item to be deleted; context which used to enable log with context
-// returns error in case of error
-DeleteItemWithContext(ctx context.Context, key KeyInterface) error
-
-// SaveItemsWithContext batch save a slice of items by key; it accepts key of item to be saved; item to be saved; context which used to enable log with context
-// returns error in case of error
-SaveItemsWithContext(ctx context.Context, key KeyInterface, items any) error
-
-// DeleteItemsWithContext deletes items matching the keys; it accepts array of keys to be deleted; context which used to enable log with context
-// returns error in case of error
-DeleteItemsWithContext(ctx context.Context, key []KeyInterface) error
-
-// GetItemsWithContext by key; it accepts key of item to get it; context which used to enable log with context
-// returns true if items are found, returns false and nil if no items found, returns false and error in case of error
-GetItemsWithContext(ctx context.Context, key KeyInterface, out any) (bool, error)
-
-// QueryWithContext by query; it accepts a query interface that is used to get the table name, hash key and range key with its operator if it exists;
-// context which used to enable log with context, the output will be given in items
-// returns error in case of error
-QueryWithContext(ctx context.Context, query QueryInterface, item any) error
-
-// GIndex returns index repository
-GIndex(name string) GlobalIndexInterface
-
-// OptimisticLockSaveWithContext saves an item if the version attribute on the server matches the version of the object
-OptimisticLockSaveWithContext(ctx context.Context, key KeyInterface, item any) (bool, error)
-
-// ScanIteratorWithContext returns an instance of an iterator that provides methods to use for scanning tables
-ScanIteratorWithContext(ctx context.Context, key KeyInterface, searchLimit int64) (IteratorInterface, error)
-
-// ConditionalUpdateWithContext updates an item if the passed expression and condition evaluates to true
-ConditionalUpdateWithContext(ctx context.Context, key KeyInterface, item any, expression string, expressionArgs ...any) (bool, error)
-
-// BatchGetItemsWithContext gets multiple items by their keys; it accepts a slice of keys (all from the same table)
-// and fills out (pointer to a slice) with any found items.
-// returns true if at least one item is found, returns false and nil if no items found, returns false and error in case of error
-BatchGetItemsWithContext(ctx context.Context, keys []KeyInterface, out any) (bool, error)
+found, err := repo.GetItemWithContext(ctx, key, &user)
+err = repo.SaveItemWithContext(ctx, key, &user)
+err = repo.DeleteItemWithContext(ctx, key)
+found, err = repo.GetItemsWithContext(ctx, key, &users) // all items with this hash key
+err = repo.QueryWithContext(ctx, q, &users)
 ```
 
-**GlobalIndexInterface:**
+- `found == false` with a nil error means there is no item. It is not a failure.
+- The range operators are `Equal` (the default), `Less`, `LessOrEqual`, `Greater`,
+  `GreaterOrEqual`, `BeginsWith` and `Between`, which takes a two-element slice.
+  `WithDescending()` reverses the order.
+- `OptimisticLockSaveWithContext` (for models implementing `ModelInterface`) and
+  `ConditionalUpdateWithContext` return `false, nil` when the condition fails. Only
+  `true, nil` means the write happened.
+
+### Updates
+
 ```go
-// GetItemWithContext get item from index; it accepts a key interface that is used to get the table name, hash key and range key if it exists;
-// context which used to enable log with context; the output will be given in item
-// returns true if item is found, returns false and nil if no item found, returns false and an error in case of error
-GetItemWithContext(ctx context.Context, key KeyInterface, item interface{}) (bool, error)
-
-// GetItemsWithContext by key from index; it accepts a key interface that is used to get the table name, hash key and range key if it exists;
-// context which used to enable log with context, the output will be given in items
-// returns true if items are found, returns false and nil if no items found, returns false and error in case of error
-GetItemsWithContext(ctx context.Context, key KeyInterface, items interface{}) (bool, error)
-
-// GetItemsWithRangeWithContext same as GetItemsWithContext, but also respects range key
-GetItemsWithRangeWithContext(ctx context.Context, key KeyInterface, items interface{}) (bool, error)
-
-// QueryWithContext by query; it accepts a query interface that is used to get the table name, hash key and range key with its operator if it exists;
-// context which used to enable log with context, the output will be given in items
-// returns error in case of error
-QueryWithContext(ctx context.Context, query QueryInterface, item interface{}) error
+err = repo.UpdateWithUpdateExpressions(ctx, key, djoemo.UpdateExpressions{
+	djoemo.Set:     {"Email": "new@example.com"},
+	djoemo.Add:     {"LoginCount": 1},
+	djoemo.SetExpr: {"'Score' = 'Score' + ?": []any{10}},
+})
 ```
 
-**KeyInterface:**
-Acts as adapter between dynamo db table key and golang model.
-```go
-// TableName returns dynamo table name
-TableName() string
+The expression kinds are `Set`, `SetIfNotExists`, `SetSet`, `Add` and `SetExpr`. `SetSet`
+stores the value as a set, and an empty set removes the attribute. In `SetExpr` keys and
+in condition expressions, `'Name'` quotes an attribute name, `?` takes the next argument
+as a value and `$` takes it as a name. The `...AndReturnValue` variants decode the
+updated item into a destination.
 
-// HashKeyName returns the name of hash key if it exists
-HashKeyName() *string
-
-// RangeKeyName returns the name of range key if it exists
-RangeKeyName() *string
-
-// HashKey returns the hash key value
-HashKey() interface{}
-
-// RangeKey returns the range key value
-RangeKey() interface{}
-```
-
-**LogInterface:**
-To support debug, it's necessary to provide a logger with this interface.
-```go
-// WithFields adds fields from map string interface to logger
-WithFields(fields map[string]interface{}) LogInterface
-
-// WithField adds a single field to logger
-WithField(field string, value any) LogInterface
-
-// WithContext adds context to logger
-WithContext(ctx context.Context) LogInterface
-
-// Info logs info
-Info(message string )
-
-// Warn logs warning
-Warn(message string )
-
-// Error logs error
-Error(message string )
-```
-
-**MetricsInterface:**
-To support metrics, it's necessary to provide a metrics publisher with this interface.
-```go
-// Record publishes metrics for an operation
-Record(ctx context.Context, caller string, key KeyInterface, duration time.Duration, err *error)
-```
-
-## Usage
-
-**Get example:**
+### Batches, scans and indexes
 
 ```go
-// enable log by passing logger interface
-repository.WithLog(logInterface)
+found, err := repo.BatchGetItemsWithContext(ctx, keys, &users)
+err = repo.SaveItemsWithContext(ctx, key, items)
+err = repo.DeleteItemsWithContext(ctx, keys)
 
-// enable metrics by passing metrics interface
-repository.WithMetrics(metricsInterface)
-
-user := &User{}
-// use factory to create dynamo key interface
-key := djoemo.Key().
-    WithTableName("user").
-    WithHashKeyName("UserUUID").
-    WithHashKey("123")
-
-// optional:
-// create context with source label for metrics (increase observability)
-ctx = WithSourceLabel(ctx, "FooBarAPI")
-
-// get item
-found, err := repository.GetItemWithContext(
-    ctx,
-	key,
-	user)
+it, err := repo.ScanIteratorWithContext(ctx, key, 0) // 0 means no page limit
 if err != nil {
-    fmt.Println(err.Error())
+	return err
+}
+for it.NextItem(&user) {
+	// use user
+}
+if err := it.Err(); err != nil { // set only when the scan stopped early
+	return err
 }
 
-if !found {
-    fmt.Println("user not found")
-}
+index := repo.GIndex("UserEmailIndex")
+found, err = index.GetItemsWithContext(ctx, key, &users)
+found, err = index.GetItemWithContext(ctx, key, &user) // ErrTooMany if several match
+err = index.QueryWithContext(ctx, q, &users)
 ```
 
-**notes**  
-* The operation will not fail, if publish of metrics returns an error. If the logger is enabled, it will just log the error.
+Batch keys must share the table and the key shape. djoemo splits requests at DynamoDB's
+limits of 100 reads and 25 writes, and retries unprocessed items with jittered backoff
+for up to 5 seconds. After that the call returns `ErrBatchRetryExhausted`, and some
+writes may already have been applied.
 
-For more examples see examples/example.go .
+## Encoding
+
+A field is stored under its Go name, or under the name in a `dynamo:"Name"` tag.
+`dynamo:"-"` skips it, `,omitempty` leaves out zero values, and `,set` stores a string or
+number collection as a DynamoDB set, which decodes into a slice, `map[K]bool` or
+`map[K]struct{}`. Other guregu tag options are ignored. Empty strings and binary values,
+nil maps and nil pointers are left out, and nil slices are written as empty lists.
+
+A type can encode itself with these methods, plus the matching `Unmarshal...` methods.
+They are checked in this order:
+
+```go
+MarshalDynamoV2() (types.AttributeValue, error)
+MarshalDynamoDBAttributeValue() (types.AttributeValue, error)
+MarshalDynamo() (types.AttributeValue, error)
+```
+
+`types` is the AWS SDK v2 package. A method with the AWS SDK v1 signature returns an error
+that names the type. Add `MarshalDynamoV2` and `UnmarshalDynamoV2` next to it, and
+v1 callers keep using the old methods. `encoding.TextMarshaler` types are stored as
+strings, which includes `time.Time`. `DjoemoTime` stores Unix nanoseconds as a number.
+
+For types you cannot add methods to, register a hook. Hooks win over methods and must be
+safe for concurrent use:
+
+```go
+codec := djoemo.NewCachedCodec(map[reflect.Type]djoemo.Hook{
+	reflect.TypeFor[AppID](): {
+		Encode: func(v reflect.Value) (types.AttributeValue, error) {
+			return &types.AttributeValueMemberS{Value: v.String()}, nil
+		},
+	},
+})
+repo := djoemo.NewRepository(client, codec)
+```
+
+To replace encoding completely, pass a `Codec` with your own functions. It must set every
+function that your calls use.
+
+## Migrating from v1
+
+- v1 (`github.com/adjoeio/djoemo`) is a separate module with its own types. Its fixes go
+  to the `v0` branch.
+- `NewRepository` takes an AWS SDK v2 client instead of `dynamodbiface.DynamoDBAPI`.
+  v2 does not depend on guregu/dynamo or AWS SDK v1.
+- Iterators have `Err()`, and Prometheus metrics moved to the `prommetrics` package.
+- For the supported types and tags, v2 writes the attributes v1 wrote, so each reads
+  the other's rows. Hash-only keys from v1 models (`WithRangeKeyName("")`) work,
+  `SaveItemWithContext(ctx, new(Model).Key(), item)` still works, and a nil pointer is
+  still passed to a pointer-receiver marshaler.
+
+## Metrics
+
+```go
+repo.WithMetrics(prommetrics.New(registry, nil)) // nil uses prommetrics.DefaultConfig()
+```
+
+`prommetrics` records a counter and a histogram per operation (`read`, `commit`,
+`update`, `delete`), labelled `status`, `table` and `source`. `source` is the value set
+with `djoemo.WithSourceLabel(ctx, ...)`, or else the caller's `file.go:line`. Recording
+never fails a DynamoDB call. `WithMetrics` accepts any `MetricsInterface`.
+
+## Testing
+
+`Client` is an interface of the DynamoDB methods djoemo calls. Embed it in a fake and
+implement only the methods your test uses, so tests need no DynamoDB.
+
+## Benchmarks
+
+Comparisons with v1 and between revisions are in [`benchmarks/`](benchmarks/README.md).
