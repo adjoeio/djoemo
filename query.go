@@ -1,94 +1,190 @@
 package djoemo
 
-// Operator is an operation to apply comparisons.
-type Operator string
+import (
+	"context"
+	"errors"
+	"math"
+	"regexp"
+	"strings"
+	"unicode/utf8"
 
-// Operators used for comparing against the range key.
-const (
-	Equal          Operator = "EQ"
-	NotEqual                = "NE"
-	Less                    = "LT"
-	LessOrEqual             = "LE"
-	Greater                 = "GT"
-	GreaterOrEqual          = "GE"
-	BeginsWith              = "BEGINS_WITH"
-	Between                 = "BETWEEN"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 )
 
-type query struct {
-	key
-	rangeOp    Operator
-	descending bool
-	limit      *int64
-}
+var (
+	errQueryRangeName = errors.New("invalid range key name")
+	errQueryOperator  = errors.New("invalid query range operator")
+	errQueryBetween   = errors.New("BETWEEN requires two range values")
+	queryResourceName = regexp.MustCompile(`^[A-Za-z0-9_.-]{3,255}$`)
+)
 
-// Key factory method to create struct that implements key interface
-func Query() *query {
-	return &query{}
-}
-
-// WithTableName set djoemo key table name
-func (q *query) WithTableName(tableName string) *query {
-	q.tableName = tableName
-	return q
-}
-
-// WithHashKeyName set djoemo key hash key name
-func (q *query) WithHashKeyName(hashKeyName string) *query {
-	q.hashKeyName = &hashKeyName
-	return q
-}
-
-// WithRangeKeyName set djoemo key range key name
-func (q *query) WithRangeKeyName(rangeKeyName string) *query {
-	q.rangeKeyName = &rangeKeyName
-	return q
-}
-
-// WithHashKey set djoemo key hash key value
-func (q *query) WithHashKey(hashKey interface{}) *query {
-	q.hashKey = hashKey
-	return q
-}
-
-// WithRangeKey set djoemo key range key value
-func (q *query) WithRangeKey(rangeKey interface{}) *query {
-	q.rangeKey = rangeKey
-	return q
-}
-
-// WithRangeKey set djoemo key range key value
-func (q *query) WithRangeOp(rangeOp Operator) *query {
-	q.rangeOp = rangeOp
-	return q
-}
-
-// WithLimit set djoemo query limit
-func (q *query) WithLimit(limit int64) *query {
-	q.limit = &limit
-	return q
-}
-
-// WithDescending set djoemo query desnding to true
-func (q *query) WithDescending() *query {
-	q.descending = true
-	return q
-}
-
-// RangeRangeOperator returns the operator used for comparing against the range key
-func (q *query) RangeOp() Operator {
-	if q.rangeOp == "" {
-		return Equal
+func (r *Repository) QueryWithContext(ctx context.Context, q QueryInterface, out any) (err error) {
+	record := r.record(ctx, OpRead, q)
+	defer func() { record(err) }()
+	in, err := r.queryInput(q)
+	if err != nil {
+		return err
 	}
-	return q.rangeOp
+	items, err := r.queryPages(ctx, in, queryResultLimit(q))
+	if err != nil {
+		return err
+	}
+	return r.codec.DecodeItems(items, out)
 }
 
-// Limit returns the result limit
-func (q *query) Limit() *int64 {
-	return q.limit
+func (r *Repository) GetItemsWithContext(ctx context.Context, key KeyInterface, out any) (found bool, err error) {
+	record := r.record(ctx, OpRead, key)
+	defer func() { record(err) }()
+	in, err := r.hashQueryInput(key)
+	if err != nil {
+		return false, err
+	}
+	return r.queryItems(ctx, in, out)
 }
 
-// Descending returns scan direction
-func (q *query) Descending() bool {
-	return q.descending
+func (r *Repository) hashQueryInput(key KeyInterface) (*dynamodb.QueryInput, error) {
+	if key == nil || !queryResourceName.MatchString(key.TableName()) {
+		return nil, ErrInvalidTableName
+	}
+	if key.HashKeyName() == nil || !queryAttributeName(*key.HashKeyName()) {
+		return nil, ErrInvalidHashKeyName
+	}
+	if key.HashKey() == nil {
+		return nil, ErrInvalidHashKeyValue
+	}
+	hash, err := r.value(key.HashKey())
+	if err != nil {
+		return nil, err
+	}
+	table, expression := key.TableName(), "#h = :h"
+	return &dynamodb.QueryInput{
+		TableName: &table, KeyConditionExpression: &expression,
+		ExpressionAttributeNames:  map[string]string{"#h": *key.HashKeyName()},
+		ExpressionAttributeValues: map[string]types.AttributeValue{":h": hash},
+	}, nil
+}
+
+func queryAttributeName(name string) bool {
+	return strings.TrimSpace(name) != "" && len(name) <= 65535 && utf8.ValidString(name)
+}
+
+func queryResultLimit(q QueryInterface) int64 {
+	if limit := q.Limit(); limit != nil && *limit > 0 {
+		return *limit
+	}
+	return 0
+}
+
+func (r *Repository) queryInput(q QueryInterface) (*dynamodb.QueryInput, error) {
+	in, err := r.hashQueryInput(q)
+	if err != nil {
+		return nil, err
+	}
+	if err = r.queryRange(in, q); err != nil {
+		return nil, err
+	}
+	forward := !q.Descending()
+	in.ScanIndexForward = &forward
+	// Keep the total result limit separate from the SDK's per-request limit.
+	return in, nil
+}
+
+func (r *Repository) queryRange(in *dynamodb.QueryInput, q QueryInterface) error {
+	if q.RangeKeyName() == nil || q.RangeKey() == nil {
+		return nil
+	}
+	// v1 models of hash-only tables report an empty range name and value.
+	if text, ok := q.RangeKey().(string); ok && text == "" && *q.RangeKeyName() == "" {
+		return nil
+	}
+	if !queryAttributeName(*q.RangeKeyName()) {
+		return errQueryRangeName
+	}
+	var comparison string
+	switch q.RangeOp() {
+	case "", Equal:
+		comparison = "#r = :r"
+	case Less:
+		comparison = "#r < :r"
+	case LessOrEqual:
+		comparison = "#r <= :r"
+	case Greater:
+		comparison = "#r > :r"
+	case GreaterOrEqual:
+		comparison = "#r >= :r"
+	case BeginsWith:
+		comparison = "begins_with(#r, :r)"
+	case Between:
+		comparison = "#r BETWEEN :r AND :r2"
+	case NotEqual:
+		return errQueryOperator
+	default:
+		return errQueryOperator
+	}
+	value, err := r.value(q.RangeKey())
+	if err != nil {
+		return err
+	}
+	if q.RangeOp() == Between {
+		list, ok := value.(*types.AttributeValueMemberL)
+		if !ok || len(list.Value) != 2 {
+			return errQueryBetween
+		}
+		value = list.Value[0]
+		in.ExpressionAttributeValues[":r2"] = list.Value[1]
+	}
+	in.ExpressionAttributeValues[":r"] = value
+	in.ExpressionAttributeNames["#r"] = *q.RangeKeyName()
+	expression := *in.KeyConditionExpression + " AND " + comparison
+	in.KeyConditionExpression = &expression
+	return nil
+}
+
+// queryPages accumulates raw items before decoding, so a failed later page
+// never publishes a partial result to the caller.
+func (r *Repository) queryPages(ctx context.Context, in *dynamodb.QueryInput, limit int64) ([]map[string]types.AttributeValue, error) {
+	input := *in
+	items := make([]map[string]types.AttributeValue, 0)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		remaining := limit - int64(len(items))
+		if remaining > 0 && remaining <= math.MaxInt32 {
+			pageLimit := int32(remaining)
+			input.Limit = &pageLimit
+		} else if remaining > math.MaxInt32 {
+			pageLimit := int32(math.MaxInt32)
+			input.Limit = &pageLimit
+		}
+		page, err := r.client.Query(ctx, &input)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, page.Items...)
+		if limit > 0 && int64(len(items)) >= limit {
+			items = items[:limit]
+			break
+		}
+		if len(page.LastEvaluatedKey) == 0 {
+			break
+		}
+		input.ExclusiveStartKey = page.LastEvaluatedKey
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func (r *Repository) queryItems(ctx context.Context, in *dynamodb.QueryInput, out any) (bool, error) {
+	items, err := r.queryPages(ctx, in, 0)
+	if err != nil {
+		return false, err
+	}
+	if err = r.codec.DecodeItems(items, out); err != nil {
+		return false, err
+	}
+	return len(items) > 0, nil
 }

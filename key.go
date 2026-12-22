@@ -4,101 +4,67 @@ type key struct {
 	tableName    string
 	hashKeyName  *string
 	rangeKeyName *string
-	hashKey      interface{}
-	rangeKey     interface{}
+	hashKey      any
+	rangeKey     any
 }
 
-// Key factory method to create struct that implements key interface
-func Key() *key {
-	return &key{}
-}
+func Key() *key                               { return &key{} }
+func (k *key) WithTableName(v string) *key    { k.tableName = v; return k }
+func (k *key) WithHashKeyName(v string) *key  { k.hashKeyName = &v; return k }
+func (k *key) WithRangeKeyName(v string) *key { k.rangeKeyName = &v; return k }
+func (k *key) WithHashKey(v any) *key         { k.hashKey = v; return k }
+func (k *key) WithRangeKey(v any) *key        { k.rangeKey = v; return k }
+func (k *key) TableName() string              { return k.tableName }
+func (k *key) HashKeyName() *string           { return k.hashKeyName }
+func (k *key) RangeKeyName() *string          { return k.rangeKeyName }
+func (k *key) HashKey() any                   { return k.hashKey }
+func (k *key) RangeKey() any                  { return k.rangeKey }
 
-// WithTableName set djoemo key table name
-func (k *key) WithTableName(tableName string) *key {
-	k.tableName = tableName
-	return k
-}
-
-// WithHashKeyName set djoemo key hash key name
-func (k *key) WithHashKeyName(hashKeyName string) *key {
-	k.hashKeyName = &hashKeyName
-	return k
-}
-
-// WithRangeKeyName set djoemo key range key name
-func (k *key) WithRangeKeyName(rangeKeyName string) *key {
-	k.rangeKeyName = &rangeKeyName
-	return k
-}
-
-// WithHashKey set djoemo key hash key value
-func (k *key) WithHashKey(hashKey interface{}) *key {
-	k.hashKey = hashKey
-	return k
-}
-
-// WithRangeKey set djoemo key range key value
-func (k *key) WithRangeKey(rangeKey interface{}) *key {
-	k.rangeKey = rangeKey
-	return k
-}
-
-// TableName returns the djoemo table name
-func (k *key) TableName() string {
-	return k.tableName
-}
-
-// HashKeyName returns the name of hash key if exists
-func (k *key) HashKeyName() *string {
-	return k.hashKeyName
-}
-
-// RangeKeyName returns the name of range key if exists
-func (k *key) RangeKeyName() *string {
-	return k.rangeKeyName
-}
-
-// HashKey returns the hash key value
-func (k *key) HashKey() interface{} {
-	return k.hashKey
-}
-
-// HashKey returns the range key value
-func (k *key) RangeKey() interface{} {
-	return k.rangeKey
-}
-
-func isValidKey(key KeyInterface) error {
-	if err := isValidTableName(key); err != nil {
-		return err
-	}
-	if err := isValidHashKeyName(key); err != nil {
-		return err
-	}
-	if err := isValidHashKey(key); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-func isValidTableName(key KeyInterface) error {
-	if key.TableName() == "" {
+// validTable checks what a put needs from a key: the item carries its own key
+// attributes, so callers may pass a key that only names the table.
+func validTable(k KeyInterface) error {
+	switch {
+	case k == nil || k.TableName() == "":
 		return ErrInvalidTableName
-	}
-	return nil
-}
-
-func isValidHashKeyName(key KeyInterface) error {
-	if key.HashKeyName() == nil {
+	case k.HashKeyName() == nil || *k.HashKeyName() == "":
 		return ErrInvalidHashKeyName
 	}
 	return nil
 }
 
-func isValidHashKey(key KeyInterface) error {
-	if key.HashKey() == nil {
+func validKey(k KeyInterface) error {
+	if err := validTable(k); err != nil {
+		return err
+	}
+	if k.HashKey() == nil {
+		return ErrInvalidHashKeyValue
+	}
+	if value, ok := k.HashKey().(string); ok && value == "" {
 		return ErrInvalidHashKeyValue
 	}
 	return nil
+}
+
+// rangeKey returns the range attribute of a valid key, or an empty name when the
+// key addresses a hash-only table. v1 models of hash-only tables report an empty
+// range name and value rather than none, so that shape counts as absent.
+// ignoreEmptyValue also drops a named range whose value is an empty string.
+func rangeKey(k KeyInterface, ignoreEmptyValue bool) (name string, value any, err error) {
+	if pointer := k.RangeKeyName(); pointer != nil {
+		name = *pointer
+	}
+	value = k.RangeKey()
+	text, isText := value.(string)
+	emptyText := isText && text == ""
+	switch {
+	case name == "" && (value == nil || emptyText):
+		return "", nil, nil
+	case name == "":
+		return "", nil, ErrInvalidRangeKey
+	case emptyText && ignoreEmptyValue:
+		return "", nil, nil
+	case value == nil || emptyText || name == *k.HashKeyName():
+		return "", nil, ErrInvalidRangeKey
+	}
+	return name, value, nil
 }
